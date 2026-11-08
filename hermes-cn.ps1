@@ -50,7 +50,7 @@ try {
 } catch {
 }
 
-$Script:Version       = '1.0.2'
+$Script:Version       = '1.4.0'
 $Script:OfficialOrigin = 'https://github.com/NousResearch/hermes-agent.git'
 $Script:BackupSuffix  = '.hermes-cn.bak'
 $Script:ProbeTimeout  = 25
@@ -196,8 +196,10 @@ $PypiCandidates = @(
 )
 
 $GitCandidates = @(
-    [pscustomobject]@{ Name = 'GitCode';    Url = 'https://gitcode.com/GitHub_Trending/he/hermes-agent.git' }
+    [pscustomobject]@{ Name = 'ghproxy.icu'; Url = 'https://ghproxy.icu/https://github.com/NousResearch/hermes-agent.git' }
+    [pscustomobject]@{ Name = 'ghproxy.vip'; Url = 'https://ghproxy.vip/https://github.com/NousResearch/hermes-agent.git' }
     [pscustomobject]@{ Name = 'gh-proxy.cc'; Url = 'https://gh-proxy.cc/https://github.com/NousResearch/hermes-agent.git' }
+    [pscustomobject]@{ Name = 'GitCode';    Url = 'https://gitcode.com/GitHub_Trending/he/hermes-agent.git' }
 )
 
 $GhProxyCandidates = @(
@@ -293,12 +295,59 @@ function Select-PypiMirror {
 }
 
 function Select-GitMirror {
+    # 探测一个仓库要走 90 秒左右，每次都全量探测太慢。
+    # 所以先把上次选中的那个拿出来试，通了就直接用。
+    $last = Get-GitMirrorPick
+    if ($last) {
+        foreach ($c in $GitCandidates) {
+            if ($c.Url -eq $last.Url) {
+                Write-Info "沿用上次的 Git 镜像：$($c.Name)"
+                if (Test-GitMirrorCached -Url $c.Url) {
+                    Save-GitMirrorPick -Url $c.Url
+                    return $c
+                }
+                Write-WarnMsg "$($c.Name) 这次不通，重新挑一个"
+                break
+            }
+        }
+    }
     foreach ($c in $GitCandidates) {
         Write-Info "探测 Git 镜像：$($c.Name)"
-        if (Test-GitMirrorCached -Url $c.Url) { return $c }
+        if (Test-GitMirrorCached -Url $c.Url) {
+            Save-GitMirrorPick -Url $c.Url
+            return $c
+        }
         Write-WarnMsg "$($c.Name) 不可用"
     }
     return $null
+}
+
+function Get-GitMirrorPick {
+    try {
+        $f = Get-GitPickFile
+        if (Test-Path -LiteralPath $f) {
+            return (Get-Content -LiteralPath $f -TotalCount 1 -Encoding UTF8).Trim()
+        }
+    } catch { }
+    return ''
+}
+
+function Save-GitMirrorPick {
+    param([string]$Url)
+    try {
+        $f = Get-GitPickFile
+        $dir = Split-Path -Parent $f
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        Set-Content -LiteralPath $f -Value $Url -Encoding UTF8
+    } catch { }
+}
+
+function Get-GitPickFile {
+    $home = $env:USERPROFILE
+    if (-not $home) { $home = $env:HOME }
+    return (Join-Path $home '.hermes-cn\git-pick')
 }
 
 function Select-GhProxy {
@@ -541,7 +590,9 @@ function Get-EnvMap {
     # 它那部分靠仓库内的配置，详见 lib/git.sh。
     if ($Script:GitUrl) {
         $map['GIT_CONFIG_COUNT'] = '1'
-        $map['GIT_CONFIG_KEY_0'] = ('url.' + $Script:GitUrl + '/.insteadOf')
+        # 键名是 url.<替换地址>.insteadOf。替换地址里已经带了 .git，
+        # 后面不能再加斜杠，否则换出来的地址会多出一截，git 就找不到仓库。
+        $map['GIT_CONFIG_KEY_0'] = ('url.' + $Script:GitUrl + '.insteadOf')
         $map['GIT_CONFIG_VALUE_0'] = $Script:OfficialOrigin
     }
     return $map

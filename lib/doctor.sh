@@ -101,17 +101,17 @@ doctor_lock() {
     local registry
     registry=$(grep -o 'registry = "[^"]*"' "$lock" 2>/dev/null | head -1 | sed 's/registry = "//; s/"//')
     doctor_ok "依赖清单里记录的下载源：${registry}"
+    # uv lock --check 是否自洽。
+    # 已经改写过还自检不过，那才是真问题。
+    if cn_have uv; then
+      if cn_uv_lock_check "$hermes"; then
+        doctor_ok "依赖清单自检通过"
+      else
+        doctor_fail "依赖清单自检不通过"
+      fi
+    fi
   else
     doctor_warn "依赖清单还是官方地址（执行 hermes-cn.sh apply 可改写）"
-  fi
-
-  # uv lock --check 是否自洽
-  if cn_have uv; then
-    if cn_uv_lock_check "$hermes"; then
-      doctor_ok "依赖清单自检通过"
-    else
-      doctor_fail "依赖清单自检不通过"
-    fi
   fi
   return 0
 }
@@ -119,7 +119,7 @@ doctor_lock() {
 doctor_git() {
   doctor_head "GitHub 镜像"
   local sel name url
-  sel=$(cn_select_git "$CN_GIT_CANDIDATES")
+  sel=$(cn_select_git "$CN_GIT_CANDIDATES" "NousResearch/hermes-agent")
   if [ -z "$sel" ]; then
     doctor_fail "没有可用的 GitHub 镜像"
     return 1
@@ -171,7 +171,7 @@ doctor_instead_of() {
     doctor_warn "未找到 Hermes 安装目录，跳过"
     return 0
   fi
-  sel=$(cn_select_git "$CN_GIT_CANDIDATES")
+  sel=$(cn_select_git "$CN_GIT_CANDIDATES" "NousResearch/hermes-agent")
   [ -n "$sel" ] || return 0
   url=$(printf '%s' "$sel" | cut -d'|' -f2)
   # 仓库来源地址不是官方 GitHub 时，这次检查说明不了问题：

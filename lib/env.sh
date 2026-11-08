@@ -52,9 +52,12 @@ cn_write_env_file() {
 # cn_git_env_snippet —— 给外部脚本用的 git 传输层改写（环境变量版）
 # 注意：这只对脚本自身发起的 git 有效，Hermes 内部 git 会丢弃这些注入，
 # 所以内部路径靠 repo-local config（见 lib/git.sh）。
+#
+# 键名是 url.<替换地址>.insteadOf，替换地址里已经带了 .git，
+# 后面不能再加斜杠，否则替换出来的地址会多出一截，git 就找不到仓库了。
 cn_git_env_snippet() {
   _upstream="$1"; _mirror="$2"
   printf 'export GIT_CONFIG_COUNT=1\n'
-  printf 'export GIT_CONFIG_KEY_0=url.%s/.insteadOf\n' "$_mirror"
+  printf 'export GIT_CONFIG_KEY_0=url.%s.insteadOf\n' "$_mirror"
   printf 'export GIT_CONFIG_VALUE_0=%s\n' "$_upstream"
 }

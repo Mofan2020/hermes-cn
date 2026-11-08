@@ -42,20 +42,26 @@ CN_PYPI_CANDIDATES_EXTRA="
 # ---------- GitHub 仓库镜像 ----------
 # 格式：<名称>|<镜像上的完整仓库 URL>[|探测用的地址]
 #
-# 第三列是探测地址：用一个很小的公开仓库去测节点通不通。
-# 节点是现拉的，拿大仓库探测会等很久（有的节点要现建镜像），
-# 小仓库几秒就能出结果。
+# 第三列是探测地址。
 #
-# 2026-11-03 实测：
-#   gh-proxy.cc   git 协议可用
-#   gh-proxy.com  git 协议可用
-#   GitCode       现在要登录了，匿名拉不了（会提示输入用户名）
-#   gitclone      502
-#   hub.gitmirror 域名解析失败
+# 重要：探测地址必须就是目标仓库本身。
+# 之前用一个小样本仓库去探，节点只要同步过那个小仓库就算「可用」，
+# 但它未必同步了 hermes-agent，真去 clone 官方仓库就拉不到东西
+# （实测 gh-proxy.cc 能拉 Hello-World，却拉不到 hermes-agent）。
+# 所以这里探测的就是 hermes-agent 自己。
+#
+# 2026-11-05 实测（探测 hermes-agent 本身）：
+#   ghproxy.icu    能拉到，HEAD af5c2014
+#   ghproxy.vip    能拉到，HEAD af5c2014
+#   gh-proxy.cc    拉不到（只能拉它同步过的小仓库）
+#   gh-proxy.com  拉不到
+#   www.gh-proxy.cc 拉不到
 CN_GIT_CANDIDATES="
-gh-proxy.cc|https://gh-proxy.cc/https://github.com/NousResearch/hermes-agent.git|https://gh-proxy.cc/https://github.com/octocat/Hello-World.git
-gh-proxy.com|https://gh-proxy.com/https://github.com/NousResearch/hermes-agent.git|https://gh-proxy.com/https://github.com/octocat/Hello-World.git
-www.gh-proxy.cc|https://www.gh-proxy.cc/https://github.com/NousResearch/hermes-agent.git|https://www.gh-proxy.cc/https://github.com/octocat/Hello-World.git
+ghproxy.icu|https://ghproxy.icu/https://github.com/NousResearch/hermes-agent.git|https://ghproxy.icu/https://github.com/NousResearch/hermes-agent.git
+ghproxy.vip|https://ghproxy.vip/https://github.com/NousResearch/hermes-agent.git|https://ghproxy.vip/https://github.com/NousResearch/hermes-agent.git
+gh-proxy.cc|https://gh-proxy.cc/https://github.com/NousResearch/hermes-agent.git|https://gh-proxy.cc/https://github.com/NousResearch/hermes-agent.git
+gh-proxy.com|https://gh-proxy.com/https://github.com/NousResearch/hermes-agent.git|https://gh-proxy.com/https://github.com/NousResearch/hermes-agent.git
+www.gh-proxy.cc|https://www.gh-proxy.cc/https://github.com/NousResearch/hermes-agent.git|https://www.gh-proxy.cc/https://github.com/NousResearch/hermes-agent.git
 "
 
 # 想用 GitCode 的话得有账号，可以自己指定：

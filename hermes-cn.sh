@@ -62,7 +62,7 @@ else
   }
 fi
 
-CN_VERSION="1.3.1"
+CN_VERSION="1.4.0"
 
 cn_usage() {
   cat <<'EOF'
@@ -166,7 +166,7 @@ cn_resolve_sources() {
   else
     cn_step "选择 GitHub 镜像"
     local sel
-    sel=$(cn_select_git "$CN_GIT_CANDIDATES") || {
+    sel=$(cn_select_git "$CN_GIT_CANDIDATES" "NousResearch/hermes-agent") || {
       cn_warn "没有可用的 GitHub 镜像，Git 操作将走官方地址"
       CN_GIT_NAME=""; CN_GIT_URL=""
     }

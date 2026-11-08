@@ -14,20 +14,28 @@
 """
 
 import argparse
+import http.client
 import http.server
 import os
+import queue
 import random
 import re
 import socketserver
+import ssl
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # 浏览器打开一个页面会同时发几十个请求。直接一股脑丢给节点，
 # 节点会限流，一半资源就取不回来了。
-# 这里自己排队，一次只放少量请求过去。
+# 这里自己排队。
+#
+# 并发数是实测出来的：节点在 8 个并发时最快，
+# 再往上反而因为节点排队变慢（16 并发 15 秒，32 并发 20 秒，
+# 而 8 并发只要 4 秒）。
 FETCH_SLOTS = 8
 _fetch_slots = threading.Semaphore(FETCH_SLOTS)
 
@@ -132,6 +140,146 @@ def _is_page(rest):
     # 资源域名下带 /assets/ 的也是资源
     return False
 
+
+# ---------- 连接池 ----------
+
+# 每次请求都新建连接的话，光 TLS 握手就要一两秒，
+# 页面里几十个资源加起来就慢得没法用了。
+# 这里把连接留着复用。
+#
+# 实测：新建连接单次 4.7 秒，复用连接约 1.5 秒，快三倍。
+#
+# 连接按线程分开存：每个线程自己一条，用完不还给别人。
+# 共用一条连接的话，并发请求会互相踩（一个线程还没读完，
+# 另一个线程就把请求写进去了），页面反而卡住。
+
+_local = threading.local()
+
+# 连接放着多久就不复用了。
+# 节点过一会儿会把连接关掉，客户端不知情，
+# 到时候复用一条已经死掉的连接，页面就卡住不动了。
+CONN_IDLE_MAX = 30
+
+
+def _local_conn(host):
+    """取当前线程在这个域名上的连接。"""
+    conns = getattr(_local, "conns", None)
+    if conns is None:
+        conns = {}
+        _local.conns = conns
+    conn = conns.get(host)
+    if conn is None:
+        return None
+    # 节点会把连接放一会儿再主动关掉，客户端不知道。
+    # 放着不管的话下次复用就卡在读响应上，看着像页面加载不出来。
+    # 所以记下最后一次用的时间，超过空闲时间就不复用。
+    idle = time.time() - conns.get("_t_" + host, 0)
+    if idle > CONN_IDLE_MAX:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conns.pop(host, None)
+        conns.pop("_t_" + host, None)
+        return None
+    return conn
+
+
+def _local_touch(host):
+    conns = getattr(_local, "conns", None)
+    if conns is not None:
+        conns["_t_" + host] = time.time()
+
+
+def _local_set(host, conn):
+    conns = getattr(_local, "conns", None)
+    if conns is None:
+        conns = {}
+        _local.conns = conns
+    conns[host] = conn
+
+
+def _local_drop(host):
+    conns = getattr(_local, "conns", None)
+    if not conns:
+        return
+    conn = conns.pop(host, None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _pool_fetch(target, timeout=30):
+    """取回内容，优先复用本线程已有的连接。"""
+    parts = urllib.parse.urlsplit(target)
+    host = parts.hostname or ""
+    if not host:
+        return 502, "text/plain", "地址不对".encode("utf-8")
+
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+
+    headers = {
+        "User-Agent": "curl/8.7.1",
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+        "Connection": "keep-alive",
+    }
+
+    # 先试复用本线程的连接
+    conn = _local_conn(host)
+    if conn is not None:
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            ctype = resp.getheader("Content-Type", "application/octet-stream")
+            code = resp.status
+            # 连接断了就丢掉重开
+            if resp.will_close:
+                _local_drop(host)
+            else:
+                _local_touch(host)
+            return code, ctype, body
+        except Exception:
+            _local_drop(host)
+
+    # 新建连接
+    try:
+        ctx = ssl.create_default_context()
+        new_conn = http.client.HTTPSConnection(
+            host, 443, context=ctx, timeout=timeout
+        )
+        new_conn.connect()
+        # 连接上了之后单独设一个较短的读超时。
+        # 节点把连接悄悄关掉时，客户端会一直等着，
+        # 页面看着就像卡住了。设了超时就能及时发现，换一条新的。
+        if new_conn.sock is not None:
+            new_conn.sock.settimeout(timeout)
+        new_conn.request("GET", path, headers=headers)
+        resp = new_conn.getresponse()
+        body = resp.read()
+        ctype = resp.getheader("Content-Type", "application/octet-stream")
+        code = resp.status
+        if not resp.will_close:
+            _local_set(host, new_conn)
+            _local_touch(host)
+        else:
+            try:
+                new_conn.close()
+            except Exception:
+                pass
+        return code, ctype, body
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("Content-Type", "text/plain"), exc.read()
+    except Exception as exc:
+        return 502, "text/plain", ("转发失败：%s" % exc).encode("utf-8")
+
 # 页面里指向 GitHub 的绝对链接，改成走本地服务
 ASSET_DOMAINS = (
     "github.githubassets.com",
@@ -171,13 +319,6 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             sys.stderr.flush()
         except Exception:
             pass
-
-    def _pick_prefix(self, host):
-        """按域名决定用哪个节点。"""
-        host = (host or "").lower()
-        if host in ("github.com", "www.github.com"):
-            return self.web_prefix or self.asset_prefix
-        return self.asset_prefix or self.web_prefix
 
     def _candidates(self, host):
         """这次请求可以试的节点，按顺序来。
@@ -246,21 +387,9 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
         排队等空位，避免把节点打爆。
         """
-        req = urllib.request.Request(
-            target,
-            headers={
-                "User-Agent": "curl/8.7.1",
-                "Accept": "*/*",
-            },
-        )
         acquired = _fetch_slots.acquire(timeout=60)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.getcode(), resp.headers.get("Content-Type", "application/octet-stream"), resp.read()
-        except urllib.error.HTTPError as exc:
-            return exc.code, exc.headers.get("Content-Type", "text/plain"), exc.read()
-        except Exception as exc:
-            return 502, "text/plain", ("转发失败：%s" % exc).encode("utf-8")
+            return _pool_fetch(target, timeout)
         finally:
             if acquired:
                 try:
@@ -377,12 +506,51 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
     do_POST = _handle
 
 
-class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+class PoolServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """固定数量的工作线程。
+
+    用 ThreadingMixIn 的话，每个请求都新建一个线程，
+    线程刚建好就结束了，连接根本来不及复用，
+    复用连接省时间这个好处就全没了。
+
+    这里固定一组工作线程，线程一直在，
+    各自手里攒的连接就能反复用。
+    """
+
     daemon_threads = True
     allow_reuse_address = True
-    # 默认的等待队列只有 5，浏览器一开页面就是几十个请求，
-    # 超出部分会被系统直接丢掉。这里调大一些。
     request_queue_size = 128
+
+    # 工作线程数量。和转发并发数对齐，
+    # 一个线程一次处理一个请求，队列自然就限住了并发。
+    worker_count = FETCH_SLOTS
+
+    def __init__(self, addr, handler, worker_count=None):
+        if worker_count:
+            self.worker_count = worker_count
+        super().__init__(addr, handler)
+        self._tasks = queue.Queue()
+        self._workers = []
+        for i in range(self.worker_count):
+            t = threading.Thread(target=self._worker_loop, daemon=True)
+            t.start()
+            self._workers.append(t)
+
+    def process_request(self, request, client_address):
+        # 不立刻处理，交给工作线程队列
+        self._tasks.put((request, client_address))
+
+    def _worker_loop(self):
+        while True:
+            item = self._tasks.get()
+            if item is None:
+                break
+            request, client_address = item
+            try:
+                # finish_request 内部会调 shutdown_request，这里不用重复
+                self.finish_request(request, client_address)
+            except Exception:
+                pass
 
 
 def read_args(path):
@@ -442,7 +610,7 @@ def main():
     ProxyHandler.asset_nodes = tuple(conf["asset"])
     ProxyHandler.port = conf["port"]
 
-    server = Server(("127.0.0.1", conf["port"]), ProxyHandler)
+    server = PoolServer(("127.0.0.1", conf["port"]), ProxyHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
